@@ -134,7 +134,7 @@ jobs:
                 # que só instalam arquivos não precisam das depends no build —
                 # são metadados, verificados pelo pacstrap da ISO no alvo certo.
                 if [ "$NODEPS" = "true" ]; then MPFLAGS="-d"; else MPFLAGS="-s"; fi
-                su builder -c "cd \"/pkgbuild/$PKG\" && SRCDEST=/tmp/src makepkg -f $MPFLAGS --noconfirm --needed"
+                su builder -c "rm -rf \"/pkgbuild/$PKG/src\" \"/pkgbuild/$PKG/pkg\" \"/pkgbuild/$PKG/$PKG\" && cd \"/pkgbuild/$PKG\" && makepkg -f $MPFLAGS --noconfirm --needed"
                 # devolve a posse ao usuário do runner: o chown para builder
                 # deixa o diretório do pacote sem permissão para o mv que roda
                 # fora do container (Permission denied no passo de mover o .zst)
