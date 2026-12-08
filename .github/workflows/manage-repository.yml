@@ -83,20 +83,30 @@ jobs:
       # ---------------- BUILD ----------------
       - name: Compilar pacote(s)
         if: inputs.action == 'build'
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+          INPUT_NODEPS: ${{ inputs.nodeps }}
         run: |
-          if [ -z "${{ inputs.package }}" ]; then
+          set -euo pipefail
+          if [ -z "$INPUT_PACKAGE" ]; then
             echo "::error::Informe o(s) pacote(s) no campo 'package'. Use a ação 'list' para ver os disponíveis."
             exit 1
           fi
 
           docker pull archlinux:latest
 
-          IFS=',' read -ra PKGS <<< "${{ inputs.package }}"
+          IFS=',' read -ra PKGS <<< "$INPUT_PACKAGE"
           NEW_PKGS_ALL=""
 
           for pkg in "${PKGS[@]}"; do
             pkg="${pkg//[[:space:]]/}"
+            pkg="${pkg%/}"
             [ -n "$pkg" ] || continue
+
+            if [[ ! "$pkg" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || [[ "$pkg" == *".."* ]]; then
+              echo "::error::Nome de pacote inválido: ${pkg}"
+              exit 1
+            fi
 
             if [ ! -f "packages/$pkg/PKGBUILD" ]; then
               echo "::error::PKGBUILD não encontrado em packages/$pkg (o pacote existe?)"
@@ -106,54 +116,76 @@ jobs:
             echo "::group::Compilando $pkg"
             docker run --rm \
               -e PKG="$pkg" \
-              -e NODEPS="${{ inputs.nodeps }}" \
+              -e NODEPS="$INPUT_NODEPS" \
               -e RUNNER_UID="$(id -u)" \
               -e RUNNER_GID="$(id -g)" \
               -v "$GITHUB_WORKSPACE/packages:/pkgbuild" \
               archlinux:latest bash -euc '
+                if [[ ! "$PKG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || [[ "$PKG" == *".."* ]]; then
+                  echo "ERRO: nome de pacote inválido: ${PKG}" >&2
+                  exit 1
+                fi
+
                 pacman-key --init
+                pacman-key --populate archlinux
                 pacman -Sy --noconfirm archlinux-keyring
-                # openrc / dinit / elogind-openrc não existem nos repos oficiais do Arch:
-                # adiciona o repo "system" da Artix (fonte dos pacotes de init).
-                # A seção PRECISA se chamar "system" (o pacman pede o .db pelo
-                # nome da seção; no mirror o arquivo é system.db) e o mirror
-                # master da Artix não resolve no runner do GH, por isso os
-                # mirrors do pacman.conf dos profiles.
-                printf "\n[system]\nServer = https://mirrors.dotsrc.org/artix-linux/repos/system/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/system/os/x86_64\nSigLevel = Never\n" >> /etc/pacman.conf
-                printf "\n[world]\nServer = https://mirrors.dotsrc.org/artix-linux/repos/world/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/world/os/x86_64\nSigLevel = Never\n" >> /etc/pacman.conf
-                printf "\n[galaxy]\nServer = https://mirrors.dotsrc.org/artix-linux/repos/galaxy/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/galaxy/os/x86_64\nSigLevel = Never\n" >> /etc/pacman.conf
-                printf "\n[chaotic-aur]\nServer = https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64\nServer = https://geo-mirror.chaotic.cx/chaotic-aur/x86_64\nSigLevel = Never\n" >> /etc/pacman.conf
-                printf "\n[cachyos]\nServer = https://cdn77.cachyos.org/repo/x86_64/cachyos\nServer = https://us.cachyos.org/repo/x86_64/cachyos\nSigLevel = Never\n" >> /etc/pacman.conf
-                pacman -Syyu --noconfirm base-devel sudo git
+
+                # Importa e assina localmente apenas fingerprints fixos oficiais
+                # (Chaotic-AUR, Artix Buildbot, CachyOS) — sem SigLevel = Never.
+                pacman-key --recv-keys \
+                  EF925EA60F33D0CB85C44AD13056513887B78AEB \
+                  0A3EB6BB142C56653300420C1247D995F165BBAC \
+                  882DCFE48E2051D48E2562ABF3B607488DB35A47 \
+                  --keyserver hkps://keyserver.ubuntu.com
+                pacman-key --lsign-key EF925EA60F33D0CB85C44AD13056513887B78AEB
+                pacman-key --lsign-key 0A3EB6BB142C56653300420C1247D995F165BBAC
+                pacman-key --lsign-key 882DCFE48E2051D48E2562ABF3B607488DB35A47
+
+                printf "\n[system]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/system/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/system/os/x86_64\n" >> /etc/pacman.conf
+                printf "\n[world]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/world/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/world/os/x86_64\n" >> /etc/pacman.conf
+                printf "\n[galaxy]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/galaxy/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/galaxy/os/x86_64\n" >> /etc/pacman.conf
+                printf "\n[chaotic-aur]\nSigLevel = Required DatabaseOptional\nServer = https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64\nServer = https://geo-mirror.chaotic.cx/chaotic-aur/x86_64\n" >> /etc/pacman.conf
+                printf "\n[cachyos]\nSigLevel = Required DatabaseOptional\nServer = https://cdn77.cachyos.org/repo/x86_64/cachyos\nServer = https://us.cachyos.org/repo/x86_64/cachyos\n" >> /etc/pacman.conf
+
+                pacman -Sy --noconfirm artix-keyring chaotic-keyring cachyos-keyring
+                pacman-key --populate artix chaotic cachyos
+
+                pacman -Syu --noconfirm base-devel sudo git
+                # Desabilita geração de pacotes *-debug para manter o repositório enxuto
+                printf "\nOPTIONS+=(!debug)\n" >> /etc/makepkg.conf
+
                 useradd -m builder
                 echo "builder ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/builder
+                chmod 0440 /etc/sudoers.d/builder
                 chown -R builder:builder "/pkgbuild/$PKG"
-                # nodeps=true: makepkg -d. O container Arch é systemd e não
-                # aceita a stack openrc/dinit da Artix (libudev x systemd-libs, openrc/dinit
-                # x systemd-sysvcompat, dbus-openrc x dbus). Pacotes arch=any
-                # que só instalam arquivos não precisam das depends no build —
-                # são metadados, verificados pelo pacstrap da ISO no alvo certo.
+
                 if [ "$NODEPS" = "true" ]; then MPFLAGS="-d"; else MPFLAGS="-s"; fi
-                su builder -c "rm -rf \"/pkgbuild/$PKG/src\" \"/pkgbuild/$PKG/pkg\" \"/pkgbuild/$PKG/$PKG\" && cd \"/pkgbuild/$PKG\" && makepkg -f $MPFLAGS --noconfirm --needed"
-                # devolve a posse ao usuário do runner: o chown para builder
-                # deixa o diretório do pacote sem permissão para o mv que roda
-                # fora do container (Permission denied no passo de mover o .zst)
+                su builder -s /bin/bash -c '\''
+                  set -euo pipefail
+                  pkg="$1"
+                  mpflags="$2"
+                  rm -rf -- "/pkgbuild/${pkg}/src" "/pkgbuild/${pkg}/pkg" "/pkgbuild/${pkg}/${pkg}"
+                  cd "/pkgbuild/${pkg}"
+                  makepkg -f "$mpflags" --noconfirm --needed
+                '\'' -- _ "$PKG" "$MPFLAGS"
+
                 chown -R "$RUNNER_UID:$RUNNER_GID" "/pkgbuild/$PKG"
               '
             echo "::endgroup::"
 
             mkdir -p "repository/${ARCH}"
 
-            # move TODOS os pacotes gerados (split packages geram vários, ex:
-            # gdm -> gdm, libgdm, gdm-devel, gdm-dinit)
+            PKG_FILES=""
             shopt -s nullglob
             for f in "packages/$pkg"/*.pkg.tar.zst; do
               mv "$f" "repository/${ARCH}/"
-              NEW_PKGS_ALL="$NEW_PKGS_ALL $(basename "$f")"
+              fname="$(basename "$f")"
+              PKG_FILES="${PKG_FILES:+$PKG_FILES }${fname}"
+              NEW_PKGS_ALL="${NEW_PKGS_ALL:+$NEW_PKGS_ALL }${fname}"
             done
             shopt -u nullglob
 
-            echo "✅ $pkg compilado: $NEW_PKGS_ALL" >> "$GITHUB_STEP_SUMMARY"
+            echo "✅ $pkg compilado: $PKG_FILES" >> "$GITHUB_STEP_SUMMARY"
           done
 
           if [ -z "$NEW_PKGS_ALL" ]; then
@@ -169,6 +201,7 @@ jobs:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          set -euo pipefail
           docker run --rm \
             -e ARCH="$ARCH" \
             -e DB_NAME="$DB_NAME" \
@@ -178,55 +211,49 @@ jobs:
             -v "$GITHUB_WORKSPACE/repository:/repository" \
             archlinux:latest bash -euc '
               cd "/repository/$ARCH"
-              
+
+              read -ra PKG_FILES <<< "$NEW_PKGS_ALL"
               REPO_ADD_ARGS=("--remove")
 
               if [ -n "$GPG_PRIVATE_KEY" ]; then
                 echo "==> Configurando chave GPG para assinatura de pacotes e banco..."
                 mkdir -p /root/.gnupg
                 chmod 700 /root/.gnupg
-                echo "allow-loopback-pinentry" > /root/.gnupg/gpg-agent.conf
+                printf "allow-loopback-pinentry\ndefault-cache-ttl 600\nmax-cache-ttl 600\n" > /root/.gnupg/gpg-agent.conf
                 echo "pinentry-mode loopback" > /root/.gnupg/gpg.conf
-                
-                # Importa chave privada
-                echo "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
-                
-                # Obter o fingerprint importado
+
+                printf "%s\n" "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
                 FPR=$(gpg --list-secret-keys --with-colons | awk -F: '\''$1=="fpr"{print $10; exit}'\'')
-                
-                # Definir confiança máxima na chave para pacman/repo-add
                 echo "${FPR}:6:" | gpg --import-ownertrust
 
-                # Assina cada pacote (.pkg.tar.zst -> .pkg.tar.zst.sig)
-                for pkg in $NEW_PKGS_ALL; do
+                for pkg in "${PKG_FILES[@]}"; do
                   echo "==> Assinando pacote: $pkg"
-                  rm -f "${pkg}.sig"
+                  rm -f -- "${pkg}.sig"
                   if [ -n "$GPG_PASSPHRASE" ]; then
-                    gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" --detach-sign --use-agent -u "$FPR" "$pkg"
+                    printf "%s" "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --use-agent -u "$FPR" -- "$pkg"
                   else
-                    gpg --batch --yes --detach-sign --use-agent -u "$FPR" "$pkg"
+                    gpg --batch --yes --detach-sign --use-agent -u "$FPR" -- "$pkg"
                   fi
                 done
 
-                # Habilita assinatura do banco de dados (gera .db.sig e .files.sig)
                 REPO_ADD_ARGS+=("--sign" "--key" "$FPR")
-                if [ -n "$GPG_PASSPHRASE" ]; then
-                  # repo-add usa gpg diretamente, exportamos flags se necessário
-                  export GPG_PASSPHRASE
-                fi
               else
                 echo "::warning::GPG_PRIVATE_KEY não definida nos Secrets do repositório. O pacote foi publicado sem assinatura."
               fi
 
-              # --remove: apaga do disco o arquivo antigo ao atualizar o pacote
-              repo-add "${REPO_ADD_ARGS[@]}" "$DB_NAME" $NEW_PKGS_ALL
+              repo-add "${REPO_ADD_ARGS[@]}" "$DB_NAME" "${PKG_FILES[@]}"
             '
 
       # ---------------- REMOVE ----------------
       - name: Remover pacote(s)
         if: inputs.action == 'remove'
+        env:
+          INPUT_PACKAGE: ${{ inputs.package }}
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
-          if [ -z "${{ inputs.package }}" ]; then
+          set -euo pipefail
+          if [ -z "$INPUT_PACKAGE" ]; then
             echo "::error::Informe o(s) pacote(s) no campo 'package'."
             exit 1
           fi
@@ -236,35 +263,104 @@ jobs:
           fi
 
           PKG_NAMES=""
-          IFS=',' read -ra PKGS <<< "${{ inputs.package }}"
+          IFS=',' read -ra PKGS <<< "$INPUT_PACKAGE"
           for pkg in "${PKGS[@]}"; do
             pkg="${pkg//[[:space:]]/}"
+            pkg="${pkg%/}"
             [ -n "$pkg" ] || continue
-            PKG_NAMES="$PKG_NAMES $pkg"
+            if [[ ! "$pkg" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || [[ "$pkg" == *".."* ]]; then
+              echo "::error::Nome de pacote inválido: ${pkg}"
+              exit 1
+            fi
+            PKG_NAMES="${PKG_NAMES:+$PKG_NAMES }${pkg}"
           done
+
+          if [ -z "$PKG_NAMES" ]; then
+            echo "::error::Nenhum nome de pacote válido informado."
+            exit 1
+          fi
+
+          # Coleta nomes exatos de arquivo no banco antes do repo-remove
+          mapfile -t DB_FILES_TO_DELETE < <(
+            tar -xzf "repository/${ARCH}/lsd.db.tar.gz" -O --wildcards '*/desc' 2>/dev/null \
+              | awk -v targets="$PKG_NAMES" '
+                  BEGIN { n = split(targets, arr, " "); for (i = 1; i <= n; i++) want[arr[i]] = 1 }
+                  /^%FILENAME%$/ { getline; fname = $0; next }
+                  /^%NAME%$/ {
+                    getline; pname = $0
+                    if (pname in want && fname != "") print fname
+                    fname = ""
+                  }
+                '
+          )
 
           docker run --rm \
             -e ARCH="$ARCH" \
             -e DB_NAME="$DB_NAME" \
             -e PKG_NAMES="$PKG_NAMES" \
+            -e GPG_PRIVATE_KEY="$GPG_PRIVATE_KEY" \
+            -e GPG_PASSPHRASE="$GPG_PASSPHRASE" \
             -v "$GITHUB_WORKSPACE/repository:/repository" \
             archlinux:latest bash -euc '
               cd "/repository/$ARCH"
-              repo-remove "$DB_NAME" $PKG_NAMES
+
+              read -ra PKG_ARRAY <<< "$PKG_NAMES"
+              REPO_REMOVE_ARGS=()
+
+              if [ -n "$GPG_PRIVATE_KEY" ]; then
+                echo "==> Configurando chave GPG para reassinar o banco de dados..."
+                mkdir -p /root/.gnupg
+                chmod 700 /root/.gnupg
+                printf "allow-loopback-pinentry\ndefault-cache-ttl 600\nmax-cache-ttl 600\n" > /root/.gnupg/gpg-agent.conf
+                echo "pinentry-mode loopback" > /root/.gnupg/gpg.conf
+
+                printf "%s\n" "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
+                FPR=$(gpg --list-secret-keys --with-colons | awk -F: '\''$1=="fpr"{print $10; exit}'\'')
+                echo "${FPR}:6:" | gpg --import-ownertrust
+
+                # Pré-aquece o gpg-agent com a passphrase via stdin (sem expor na cmdline)
+                if [ -n "$GPG_PASSPHRASE" ]; then
+                  printf "%s" "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --detach-sign --use-agent -u "$FPR" -o /dev/null /dev/null
+                fi
+
+                REPO_REMOVE_ARGS+=("--sign" "--key" "$FPR")
+              else
+                echo "::error::GPG_PRIVATE_KEY ausente; recusando modificar lsd.db sem reassinatura."
+                exit 1
+              fi
+
+              repo-remove "${REPO_REMOVE_ARGS[@]}" "$DB_NAME" "${PKG_ARRAY[@]}"
             '
 
-          # apaga os arquivos dos pacotes removidos e suas assinaturas
+          # Remove somente os arquivos exatos dos pacotes removidos (sem wildcard destrutivo por prefixo)
           cd "repository/${ARCH}"
-          for pkg in $PKG_NAMES; do
-            rm -fv "${pkg}-"*.pkg.tar.zst "${pkg}-"*.pkg.tar.zst.sig
+          for fname in "${DB_FILES_TO_DELETE[@]}"; do
+            [ -n "$fname" ] || continue
+            rm -fv -- "$fname" "${fname}.sig"
           done
 
+          read -ra PKG_ARRAY <<< "$PKG_NAMES"
+          shopt -s nullglob
+          for f in *.pkg.tar.zst; do
+            base="${f%.pkg.tar.zst}"
+            name_only="${base%-*-*-*}"
+            for pkg in "${PKG_ARRAY[@]}"; do
+              if [ "$name_only" = "$pkg" ]; then
+                rm -fv -- "$f" "${f}.sig"
+                break
+              fi
+            done
+          done
+          shopt -u nullglob
+
       # ---------------- PÓS-PROCESSAMENTO ----------------
-      - name: Substituir symlinks por cópias reais
+      - name: Substituir symlinks por cópias reais e limpar backups .old
         if: inputs.action != 'list'
         run: |
+          set -euo pipefail
           # GitHub raw não serve symlinks: converte lsd.db / lsd.files (e suas assinaturas) em arquivos reais
           cd "repository/${ARCH}"
+          rm -f lsd.db.tar.gz.old lsd.db.tar.gz.old.sig lsd.files.tar.gz.old lsd.files.tar.gz.old.sig
           for link in lsd.db lsd.files lsd.db.sig lsd.files.sig; do
             if [ -L "$link" ]; then
               target=$(readlink "$link")
@@ -277,7 +373,11 @@ jobs:
 
       - name: Commit e push
         if: inputs.action != 'list'
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_PACKAGE: ${{ inputs.package }}
         run: |
+          set -euo pipefail
           cd repository
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -286,37 +386,10 @@ jobs:
             echo "Nenhuma alteração para commitar."
             exit 0
           fi
-          if [ "${{ inputs.action }}" = "build" ]; then
-            msg="build: adicionar/atualizar ${{ inputs.package }}"
+          if [ "$INPUT_ACTION" = "build" ]; then
+            msg="build: adicionar/atualizar ${INPUT_PACKAGE}"
           else
-            msg="remove: remover ${{ inputs.package }}"
+            msg="remove: remover ${INPUT_PACKAGE}"
           fi
           git commit -m "$msg"
           git push
-
-      # ---------------- UPLOAD SOURCEFORGE (FILES) ----------------
-#      - name: Sincronizar com SourceForge Files
-#        if: inputs.action != 'list'
-#        env:
-#          SF_SSH_KEY: ${{ secrets.SF_SSH_KEY }}
-#          SF_USER: ${{ secrets.SF_USERNAME }}
-#          SF_PROJECT: ${{ secrets.SF_PROJECT }}
-#        run: |
-#          if [ -z "$SF_SSH_KEY" ] || [ -z "$SF_USER" ] || [ -z "$SF_PROJECT" ]; then
-#            echo "::warning::Secrets do SourceForge (SF_SSH_KEY, SF_USERNAME ou SF_PROJECT) não configurados. Pulando upload para o SourceForge."
-#            exit 0
-#          fi
-#
-#          echo "==> Configurando chave SSH para o SourceForge..."
-#          mkdir -p ~/.ssh
-#          chmod 700 ~/.ssh
-#          echo "$SF_SSH_KEY" > ~/.ssh/sf_key
-#          chmod 600 ~/.ssh/sf_key
-#          ssh-keyscan -t rsa,ed25519 frs.sourceforge.net >> ~/.ssh/known_hosts 2>/dev/null
-#
-#          echo "==> Enviando repositório para o SourceForge via rsync..."
-#          rsync -avz --delete -e "ssh -i ~/.ssh/sf_key" \
-#            repository/${ARCH}/ \
-#            ${SF_USER}@frs.sourceforge.net:/home/frs/project/${SF_PROJECT}/${ARCH}/
-#
-#          echo "✅ Sincronização com o SourceForge concluída com sucesso!"
