@@ -164,7 +164,7 @@ jobs:
                   set -euo pipefail
                   pkg="$1"
                   mpflags="$2"
-                  rm -rf -- "/pkgbuild/${pkg}/src" "/pkgbuild/${pkg}/pkg" "/pkgbuild/${pkg}/${pkg}"
+                  rm -rf -- "/pkgbuild/${pkg}/src" "/pkgbuild/${pkg}/pkg"
                   cd "/pkgbuild/${pkg}"
                   makepkg -f "$mpflags" --noconfirm --needed
                 '\'' -- _ "$PKG" "$MPFLAGS"
