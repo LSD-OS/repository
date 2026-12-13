@@ -131,7 +131,7 @@ jobs:
                 pacman -Sy --noconfirm archlinux-keyring
 
                 # Importa e assina localmente apenas fingerprints fixos oficiais
-                # (Chaotic-AUR, Artix Buildbot, CachyOS) — sem SigLevel = Never.
+                # (Chaotic-AUR, Artix Buildbot, CachyOS, LSD_OS) — sem SigLevel = Never.
                 pacman-key --recv-keys \
                   EF925EA60F33D0CB85C44AD13056513887B78AEB \
                   0A3EB6BB142C56653300420C1247D995F165BBAC \
@@ -141,16 +141,62 @@ jobs:
                 pacman-key --lsign-key 0A3EB6BB142C56653300420C1247D995F165BBAC
                 pacman-key --lsign-key 882DCFE48E2051D48E2562ABF3B607488DB35A47
 
-                printf "\n[system]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/system/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/system/os/x86_64\n" >> /etc/pacman.conf
-                printf "\n[world]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/world/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/world/os/x86_64\n" >> /etc/pacman.conf
-                printf "\n[galaxy]\nSigLevel = Required DatabaseOptional\nServer = https://mirrors.dotsrc.org/artix-linux/repos/galaxy/os/x86_64\nServer = https://mirror.pascalpuffke.de/artix-linux/galaxy/os/x86_64\n" >> /etc/pacman.conf
-                printf "\n[chaotic-aur]\nSigLevel = Required DatabaseOptional\nServer = https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64\nServer = https://geo-mirror.chaotic.cx/chaotic-aur/x86_64\n" >> /etc/pacman.conf
-                printf "\n[cachyos]\nSigLevel = Required DatabaseOptional\nServer = https://cdn77.cachyos.org/repo/x86_64/cachyos\nServer = https://us.cachyos.org/repo/x86_64/cachyos\n" >> /etc/pacman.conf
+                if [ -f /pkgbuild/lsd-keyring/lsd.key ]; then
+                  pacman-key --add /pkgbuild/lsd-keyring/lsd.key
+                  pacman-key --lsign-key ACED28D796B1606F89CCB0C71BE789704B4B4D36
+                fi
 
-                pacman -Sy --noconfirm artix-keyring chaotic-keyring cachyos-keyring
+                # Precedência LSD_OS + Artix ANTES de Arch [extra] (sem [core] do Arch)
+                # para que pacotes sem systemd (ex: budgie-session de [lsd], *-openrc de [world]/[galaxy])
+                # tenham prioridade sobre equivalentes com systemd do Arch.
+                printf "%s\n" \
+                  "[options]" \
+                  "Architecture = auto" \
+                  "ParallelDownloads = 5" \
+                  "SigLevel = Required DatabaseOptional" \
+                  "LocalFileSigLevel = Optional" \
+                  "IgnorePkg = runit runit-rc s6 s6-rc dinit dinit-rc systemd systemd-libs systemd-sysvcompat" \
+                  "" \
+                  "[lsd]" \
+                  "Server = https://raw.githubusercontent.com/LSD-OS/repository/main/x86_64/" \
+                  "" \
+                  "[system]" \
+                  "Server = https://mirrors.dotsrc.org/artix-linux/repos/system/os/x86_64" \
+                  "Server = https://mirror.pascalpuffke.de/artix-linux/system/os/x86_64" \
+                  "" \
+                  "[world]" \
+                  "Server = https://mirrors.dotsrc.org/artix-linux/repos/world/os/x86_64" \
+                  "Server = https://mirror.pascalpuffke.de/artix-linux/world/os/x86_64" \
+                  "" \
+                  "[galaxy]" \
+                  "Server = https://mirrors.dotsrc.org/artix-linux/repos/galaxy/os/x86_64" \
+                  "Server = https://mirror.pascalpuffke.de/artix-linux/galaxy/os/x86_64" \
+                  "" \
+                  "[chaotic-aur]" \
+                  "Server = https://cdn-mirror.chaotic.cx/chaotic-aur/x86_64" \
+                  "Server = https://geo-mirror.chaotic.cx/chaotic-aur/x86_64" \
+                  "" \
+                  "[cachyos]" \
+                  "Server = https://cdn77.cachyos.org/repo/x86_64/cachyos" \
+                  "Server = https://us.cachyos.org/repo/x86_64/cachyos" \
+                  "" \
+                  "[extra]" \
+                  "Server = https://geo.mirror.pkgbuild.com/extra/os/x86_64" \
+                  "Server = https://mirror.rackspace.com/archlinux/extra/os/x86_64" \
+                  > /etc/pacman.conf
+
+                pacman -Sy --noconfirm --disable-download-timeout artix-keyring chaotic-keyring cachyos-keyring
                 pacman-key --populate artix chaotic cachyos
 
-                pacman -Syu --noconfirm base-devel sudo git
+                # Converte o container base Arch para Artix OpenRC (remove systemd/systemd-libs)
+                # e reinstala os pacotes do [system] que linkam contra libelogind/libudev.
+                pacman -Rdd --noconfirm systemd systemd-libs systemd-sysvcompat dbus-broker dbus-broker-units 2>/dev/null || true
+                pacman -Syu --noconfirm --disable-download-timeout \
+                  system/base system/pacman system/pam system/pambase \
+                  system/util-linux system/util-linux-libs system/procps-ng \
+                  system/dbus system/device-mapper system/libusb system/pciutils \
+                  openrc udev libudev elogind libelogind elogind-openrc dbus-openrc \
+                  base-devel sudo git
                 # Desabilita geração de pacotes *-debug para manter o repositório enxuto
                 printf "\nOPTIONS+=(!debug)\n" >> /etc/makepkg.conf
 
