@@ -17,7 +17,7 @@ on:
         type: string
         required: false
       nodeps:
-        description: "true = makepkg -d, pular dependências no build (pacotes arch=any só de arquivos de serviço; o container Arch/systemd não instala a stack openrc/dinit da Artix)"
+        description: "true = makepkg -d, pular dependências no build (útil para pacotes arch=any simples de scripts/config)"
         type: boolean
         default: false
 
@@ -41,6 +41,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: repository
+          fetch-depth: 0
 
       - name: Checkout do repositório de pacotes
         uses: actions/checkout@v4
@@ -57,12 +58,13 @@ jobs:
             echo
             for d in packages/*/; do
               [ -f "${d}PKGBUILD" ] || continue
-              raw=$(grep -m1 '^pkgname=' "${d}PKGBUILD" | cut -d= -f2- | tr -d '"')
-              ver=$(grep -m1 '^pkgver=' "${d}PKGBUILD" | cut -d= -f2 | tr -d '"')
-              rel=$(grep -m1 '^pkgrel=' "${d}PKGBUILD" | cut -d= -f2 | tr -d '"')
+              raw=$(grep -m1 '^pkgname=' "${d}PKGBUILD" 2>/dev/null | cut -d= -f2- | tr -d "\"'" || true)
+              ver=$(grep -m1 '^pkgver=' "${d}PKGBUILD" 2>/dev/null | cut -d= -f2 | tr -d "\"'" || true)
+              rel=$(grep -m1 '^pkgrel=' "${d}PKGBUILD" 2>/dev/null | cut -d= -f2 | tr -d "\"'" || true)
               if [[ "$raw" == "("* ]]; then
-                # split package: lista cada sub-pacote
-                for n in $(echo "$raw" | tr -d '()'); do
+                # split package (single-line ou multi-line): lista cada sub-pacote
+                split_names=$(sed -n '/^pkgname=(/,/)/p' "${d}PKGBUILD" | sed 's/^pkgname=//' | tr -d "()\"'" || true)
+                for n in $split_names; do
                   echo "- **$n** ${ver:-?}-${rel:-?} (\`${d}\`)"
                 done
               else
@@ -73,7 +75,7 @@ jobs:
             echo "## 🗄️ Pacotes no repositório (\`${ARCH}/lsd.db\`)"
             echo
             if [ -f "repository/${ARCH}/lsd.db.tar.gz" ]; then
-              tar -xzf "repository/${ARCH}/lsd.db.tar.gz" -O --wildcards '*/desc' 2>/dev/null \
+              (tar -xzf "repository/${ARCH}/lsd.db.tar.gz" -O --wildcards '*/desc' 2>/dev/null || true) \
                 | awk '/^%NAME%$/{getline; print "- " $0}'
             else
               echo "_(repositório vazio — nenhum pacote publicado ainda)_"
@@ -120,7 +122,7 @@ jobs:
               -e RUNNER_UID="$(id -u)" \
               -e RUNNER_GID="$(id -g)" \
               -v "$GITHUB_WORKSPACE/packages:/pkgbuild" \
-              archlinux:latest bash -euc '
+              archlinux:latest bash -euo pipefail -c '
                 if [[ ! "$PKG" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || [[ "$PKG" == *".."* ]]; then
                   echo "ERRO: nome de pacote inválido: ${PKG}" >&2
                   exit 1
@@ -188,9 +190,16 @@ jobs:
                 pacman -Sy --noconfirm --disable-download-timeout artix-keyring chaotic-keyring cachyos-keyring
                 pacman-key --populate artix chaotic cachyos
 
-                # Converte o container base Arch para Artix OpenRC (remove systemd/systemd-libs)
+                # Converte o container base Arch para Artix OpenRC (remove apenas pacotes
+                # systemd efetivamente instalados, evitando falha atômica do pacman -Rdd)
                 # e reinstala os pacotes do [system] que linkam contra libelogind/libudev.
-                pacman -Rdd --noconfirm systemd systemd-libs systemd-sysvcompat dbus-broker dbus-broker-units 2>/dev/null || true
+                to_remove=()
+                for p in systemd systemd-libs systemd-sysvcompat dbus-broker dbus-broker-units; do
+                  pacman -Qq "$p" >/dev/null 2>&1 && to_remove+=("$p")
+                done
+                if ((${#to_remove[@]} > 0)); then
+                  pacman -Rdd --noconfirm "${to_remove[@]}"
+                fi
                 pacman -Syu --noconfirm --disable-download-timeout \
                   system/base system/pacman system/pam system/pambase \
                   system/util-linux system/util-linux-libs system/procps-ng \
@@ -255,7 +264,7 @@ jobs:
             -e GPG_PRIVATE_KEY="$GPG_PRIVATE_KEY" \
             -e GPG_PASSPHRASE="$GPG_PASSPHRASE" \
             -v "$GITHUB_WORKSPACE/repository:/repository" \
-            archlinux:latest bash -euc '
+            archlinux:latest bash -euo pipefail -c '
               cd "/repository/$ARCH"
 
               read -ra PKG_FILES <<< "$NEW_PKGS_ALL"
@@ -270,6 +279,10 @@ jobs:
 
                 printf "%s\n" "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
                 FPR=$(gpg --list-secret-keys --with-colons | awk -F: '\''$1=="fpr"{print $10; exit}'\'')
+                if [ -z "$FPR" ]; then
+                  echo "::error::Falha ao extrair fingerprint da chave GPG." >&2
+                  exit 1
+                fi
                 echo "${FPR}:6:" | gpg --import-ownertrust
 
                 for pkg in "${PKG_FILES[@]}"; do
@@ -284,7 +297,8 @@ jobs:
 
                 REPO_ADD_ARGS+=("--sign" "--key" "$FPR")
               else
-                echo "::warning::GPG_PRIVATE_KEY não definida nos Secrets do repositório. O pacote foi publicado sem assinatura."
+                echo "::error::GPG_PRIVATE_KEY ausente; recusando publicar pacotes/banco sem assinatura."
+                exit 1
               fi
 
               repo-add "${REPO_ADD_ARGS[@]}" "$DB_NAME" "${PKG_FILES[@]}"
@@ -347,7 +361,7 @@ jobs:
             -e GPG_PRIVATE_KEY="$GPG_PRIVATE_KEY" \
             -e GPG_PASSPHRASE="$GPG_PASSPHRASE" \
             -v "$GITHUB_WORKSPACE/repository:/repository" \
-            archlinux:latest bash -euc '
+            archlinux:latest bash -euo pipefail -c '
               cd "/repository/$ARCH"
 
               read -ra PKG_ARRAY <<< "$PKG_NAMES"
@@ -362,6 +376,10 @@ jobs:
 
                 printf "%s\n" "$GPG_PRIVATE_KEY" | gpg --batch --yes --import
                 FPR=$(gpg --list-secret-keys --with-colons | awk -F: '\''$1=="fpr"{print $10; exit}'\'')
+                if [ -z "$FPR" ]; then
+                  echo "::error::Falha ao extrair fingerprint da chave GPG." >&2
+                  exit 1
+                fi
                 echo "${FPR}:6:" | gpg --import-ownertrust
 
                 # Pré-aquece o gpg-agent com a passphrase via stdin (sem expor na cmdline)
@@ -438,4 +456,5 @@ jobs:
             msg="remove: remover ${INPUT_PACKAGE}"
           fi
           git commit -m "$msg"
+          git pull --rebase origin main
           git push
